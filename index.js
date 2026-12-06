@@ -26,7 +26,7 @@ let api = null;
 let botUID = null;
 let threadID = null;
 let groupNameLock = null;
-let nicknameLock = null;      // { mappings: {uid: nick}, single: string|null }
+let nicknameLock = null;      
 const revertTimers = {};
 let threadInfoCache = null;
 let threadInfoCacheTs = 0;
@@ -88,7 +88,7 @@ function readConvoID() {
         process.exit(1);
     }
     log(`✅ Target group thread ID: ${match[0]}`);
-    return String(match[0]);
+    return match[0];
 }
 
 // ==================== OPTIONAL FILES ====================
@@ -115,17 +115,6 @@ function parseGroupName() {
     return lines.join(' ').trim();
 }
 
-/**
- * nickname.txt formats:
- *   1. Plain (sabhi members same, bot included):
- *        Raj
- *   2. Per-user (bot ka bhi mapping daal sakte ho):
- *        9876543210=Raj
- *        1111111111=Mishra
- *   3. Mixed:
- *        Raj
- *        9876543210=Mishra
- */
 function parseNickname() {
     const raw = readOptional(CONFIG.NICKNAME_FILE);
     if (!raw) return null;
@@ -137,7 +126,7 @@ function parseNickname() {
 
     for (const l of lines) {
         const m = l.match(/^(\d{6,})\s*=\s*(.+)$/);
-        if (m) { mappings[String(m[1])] = m[2].trim(); continue; }
+        if (m) { mappings[m[1]] = m[2].trim(); continue; }
         const kv = l.match(/^nickname\s*=\s*(.+)$/i);
         if (kv) { single = kv[1].trim(); continue; }
         if (!single) single = l;
@@ -147,22 +136,24 @@ function parseNickname() {
     return { mappings, single };
 }
 
-// ==================== API HELPERS ====================
+// ==================== API HELPERS (FIXED) ====================
 function isRateLimit(err) {
     const m = (err?.message || String(err)).toLowerCase();
     return m.includes('rate') || m.includes('limit') || m.includes('spam') || m.includes('too many');
 }
 
-function callApi(fn, ...args) {
+function callApi(method, ...args) {
     return new Promise((resolve, reject) => {
-        if (typeof fn !== 'function') {
-            return reject(new Error('API method is not a function'));
-        }
         let attempt = 0;
         const run = () => {
             attempt++;
             try {
-                fn(...args, (err, data) => {
+                const fn = api[method];
+                if (typeof fn !== 'function') {
+                    return reject(new Error(`API method '${method}' not found`));
+                }
+                // .call(api, ...) fix karta hai "Function.prototype.apply was called on undefined" error
+                fn.call(api, ...args, (err, data) => {
                     if (err) {
                         if (attempt < CONFIG.API_RETRY_ATTEMPTS) {
                             const d = isRateLimit(err)
@@ -179,35 +170,27 @@ function callApi(fn, ...args) {
     });
 }
 
-function resolveTitleSetter(clientApi) {
-    if (!clientApi) return null;
-    return clientApi.setTitle || clientApi.gcname || clientApi.changeThreadName || null;
-}
-
 async function safeGcname(name) {
     try {
-        const setter = resolveTitleSetter(api);
-        if (!setter) {
-            log('❌ Group title setter method not found on api (setTitle / gcname missing)');
-            return false;
-        }
-        await callApi(setter, name, threadID);
+        await callApi('gcname', name, threadID);
         log(`✅ Group name → "${name}"`);
         threadInfoCache = null;
         return true;
     } catch (e) {
-        log(`❌ Group name set/revert failed:`, e?.message || e);
+        log(`❌ gcname failed:`, e?.message || e);
         return false;
     }
 }
 
 async function safeSetNickname(nickname, uid) {
     try {
-        await callApi(api.setNickname, nickname, threadID, String(uid));
-        log(`✅ Nickname → "${nickname}" [${uid}${String(uid) === String(botUID) ? ' (bot)' : ''}]`);
+        // Fallback to changeNickname if setNickname fails/not exists
+        const method = typeof api.changeNickname === 'function' ? 'changeNickname' : 'setNickname';
+        await callApi(method, nickname, threadID, uid);
+        log(`✅ Nickname → "${nickname}" [${uid}${uid === botUID ? ' (bot)' : ''}]`);
         return true;
     } catch (e) {
-        log(`❌ setNickname failed [${uid}]:`, e?.message || e);
+        log(`❌ ${method} failed [${uid}]:`, e?.message || e);
         return false;
     }
 }
@@ -216,7 +199,7 @@ async function getThreadInfo(force = false) {
     if (!force && threadInfoCache && Date.now() - threadInfoCacheTs < 3 * 60 * 1000) {
         return threadInfoCache;
     }
-    const info = await callApi(api.getThreadInfo, threadID);
+    const info = await callApi('getThreadInfo', threadID);
     threadInfoCache = info;
     threadInfoCacheTs = Date.now();
     return info;
@@ -227,8 +210,7 @@ async function startupApplyGroupName() {
     if (!groupNameLock) return;
     try {
         const info = await getThreadInfo(true);
-        const currentTitle = (info?.threadName ?? info?.name ?? '').trim();
-        if (currentTitle === groupNameLock) {
+        if (info.threadName === groupNameLock) {
             log(`✅ Group name already correct`);
             return;
         }
@@ -246,15 +228,13 @@ async function startupBulkNicknames() {
 
     try {
         const info = await getThreadInfo(true);
-        const participants = info?.userInfo || [];
+        const participants = info.userInfo || [];
 
         let total = 0, applied = 0, skipped = 0, failed = 0;
         let first = true;
 
         for (const p of participants) {
-            const uid = String(p.id || p.userID || '');
-            if (!uid) continue;
-            const target = nicknameLock.mappings[uid] || nicknameLock.single;
+            const target = nicknameLock.mappings[p.id] || nicknameLock.single;
             if (!target) continue;
             total++;
 
@@ -268,7 +248,7 @@ async function startupBulkNicknames() {
             }
             first = false;
 
-            const ok = await safeSetNickname(target, uid);
+            const ok = await safeSetNickname(target, p.id);
             if (ok) applied++;
             else { failed++; await sleep(8000); }
         }
@@ -284,28 +264,27 @@ async function startupBulkNicknames() {
 
 // ==================== EVENT HANDLERS ====================
 function onThreadNameChange(event) {
-    const newName = event.logMessageData?.name ?? event.logMessageData?.threadName;
-    if (newName === undefined || newName === null || !groupNameLock) return;
-    if (String(event.threadID) !== String(threadID)) return;
-    if (String(newName) === groupNameLock) return;   // own revert skip
+    const newName = event.logMessageData?.name;
+    if (!newName || !groupNameLock) return;
+    if (event.threadID !== threadID) return;
+    if (newName === groupNameLock) return;   
 
     log(`⚠️ Rename → "${newName}" (locked: "${groupNameLock}")`);
-    scheduleRevert('name', () => safeGcname(groupNameLock));
+    scheduleRevert(`name`, () => safeGcname(groupNameLock));
 }
 
 function onNicknameChange(event) {
-    const uid = event.logMessageData?.participant_id ?? event.logMessageData?.user_id;
+    const uid = event.logMessageData?.participant_id;
     const newNick = event.logMessageData?.nickname ?? '';
     if (!uid || !nicknameLock) return;
-    if (String(event.threadID) !== String(threadID)) return;
+    if (event.threadID !== threadID) return;
 
-    const uidStr = String(uid);
-    const target = nicknameLock.mappings[uidStr] || nicknameLock.single;
+    const target = nicknameLock.mappings[uid] || nicknameLock.single;
     if (!target) return;
-    if (String(newNick) === target) return;          // own revert skip
+    if (newNick === target) return;          
 
-    log(`⚠️ Nickname [${uidStr}${uidStr === String(botUID) ? ' (bot)' : ''}] → "${newNick}" (locked: "${target}")`);
-    scheduleRevert(`nick:${uidStr}`, () => safeSetNickname(target, uidStr));
+    log(`⚠️ Nickname [${uid}${uid === botUID ? ' (bot)' : ''}] → "${newNick}" (locked: "${target}")`);
+    scheduleRevert(`nick:${uid}`, () => safeSetNickname(target, uid));
 }
 
 // ==================== DEBOUNCE ====================
@@ -319,6 +298,10 @@ function scheduleRevert(key, fn) {
 
 // ==================== MQTT LISTENER ====================
 function startMqtt() {
+    if (!api || typeof api.listenMqtt !== 'function') {
+        log('❌ MQTT listener unavailable');
+        return;
+    }
     api.listenMqtt((err, event) => {
         if (err) return log('MQTT error:', err?.message || err);
         if (!event) return;
@@ -337,7 +320,6 @@ function startMqtt() {
 // ==================== FILE WATCHER ====================
 function startWatcher() {
     setInterval(() => {
-        if (!api) return;
         try {
             const g = parseGroupName();
             const n = parseNickname();
@@ -349,7 +331,6 @@ function startWatcher() {
             if (JSON.stringify(n) !== JSON.stringify(nicknameLock)) {
                 log(`🔄 nickname.txt reloaded`);
                 nicknameLock = n;
-                if (nicknameLock) startupBulkNicknames();
             }
         } catch (e) {
             log('watcher error:', e?.message || e);
@@ -416,7 +397,7 @@ login(
             process.exit(1);
         }
         api = _api;
-        botUID = String(api.getCurrentUserID());
+        botUID = api.getCurrentUserID();
         log('✅ Logged in UID:', botUID, '(ye bhi lock hoga)');
 
         startMqtt();
