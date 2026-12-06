@@ -1,1 +1,16 @@
-
+{
+  "name": "fb-file-locker-bot",
+  "version": "5.0.0",
+  "description": "File-based FB group name & nickname locker with real-time revert",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": "18.x"
+  },
+  "dependencies": {
+    "ws3-fca": "latest",
+    "express": "^4.19.2"
+  }
+}
