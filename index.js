@@ -100,31 +100,33 @@ function parseNickname() {
     return { mappings, single };
 }
 
-// ==================== RAW MQTT API (BULLETPROOF FALLBACK) ====================
-function getMqttContext(api) {
-    let mqttClient = null;
-    let ctx = null;
-    if (api.ctx && api.ctx.mqttClient) {
-        ctx = api.ctx;
-        mqttClient = api.ctx.mqttClient;
-    } else if (api.mqttClient) {
-        mqttClient = api.mqttClient;
-    }
-    return { mqttClient, ctx };
+// ==================== RAW MQTT API (BULLETPROOF) ====================
+function generateOfflineThreadingID() {
+    const ret = Date.now();
+    const value = Math.floor(Math.random() * 4294967295);
+    const str_value = ("" + value).length > 10 ? ("" + value).substring(0, 10) : "" + value;
+    const timestamp = ("" + ret).length > 10 ? ("" + ret).substring(0, 10) : "" + ret;
+    return (timestamp + str_value) + "0";
 }
 
 async function rawSetNickname(api, nickname, threadID, participantID) {
-    const { mqttClient, ctx } = getMqttContext(api);
-    if (!mqttClient) throw new Error("MQTT client not available");
+    // Get MQTT Client and Context
+    const ctx = api.ctx || api.context || {};
+    const mqttClient = api.mqttClient || (ctx && ctx.mqttClient);
     
-    if (ctx) {
-        ctx.wsReqNumber = (ctx.wsReqNumber || 0) + 1;
-        ctx.wsTaskNumber = (ctx.wsTaskNumber || 0) + 1;
+    if (!mqttClient) throw new Error("MQTT client not available (Bot disconnected)");
+    
+    // Increment Task Numbers (if ctx exists, else fallback)
+    let wsReqNumber = Date.now();
+    let wsTaskNumber = Date.now();
+    let appID = ctx.appID || "2220391788200892"; // Standard Messenger App ID
+    
+    if (ctx.wsReqNumber !== undefined) {
+        ctx.wsReqNumber += 1;
+        ctx.wsTaskNumber += 1;
+        wsReqNumber = ctx.wsReqNumber;
+        wsTaskNumber = ctx.wsTaskNumber;
     }
-    
-    const wsReqNumber = ctx ? ctx.wsReqNumber : Date.now();
-    const wsTaskNumber = ctx ? ctx.wsTaskNumber : Date.now();
-    const appID = ctx ? ctx.appID : "2220391788200892"; // Standard FB App ID
     
     const queryPayload = {
         thread_key: threadID.toString(),
@@ -144,54 +146,7 @@ async function rawSetNickname(api, nickname, threadID, participantID) {
     const context = {
         app_id: appID,
         payload: {
-            epoch_id: parseInt(Date.now() + Math.random().toString().slice(2)),
-            tasks: [query],
-            version_id: '24631415369801570',
-        },
-        request_id: wsReqNumber,
-        type: 3,
-    };
-    context.payload = JSON.stringify(context.payload);
-    
-    return new Promise((resolve, reject) => {
-        mqttClient.publish('/ls_req', JSON.stringify(context), { qos: 1, retain: false }, (err) => {
-            if (err) return reject(err);
-            resolve();
-        });
-    });
-}
-
-async function rawGcname(api, newName, threadID) {
-    const { mqttClient, ctx } = getMqttContext(api);
-    if (!mqttClient) throw new Error("MQTT client not available");
-    
-    if (ctx) {
-        ctx.wsReqNumber = (ctx.wsReqNumber || 0) + 1;
-        ctx.wsTaskNumber = (ctx.wsTaskNumber || 0) + 1;
-    }
-    
-    const wsReqNumber = ctx ? ctx.wsReqNumber : Date.now();
-    const wsTaskNumber = ctx ? ctx.wsTaskNumber : Date.now();
-    const appID = ctx ? ctx.appID : "2220391788200892";
-    
-    const queryPayload = {
-        thread_key: threadID.toString(),
-        thread_name: newName,
-        sync_group: 1,
-    };
-    
-    const query = {
-        failure_count: null,
-        label: '32',
-        payload: JSON.stringify(queryPayload),
-        queue_name: threadID.toString(),
-        task_id: wsTaskNumber,
-    };
-    
-    const context = {
-        app_id: appID,
-        payload: {
-            epoch_id: parseInt(Date.now() + Math.random().toString().slice(2)),
+            epoch_id: parseInt(generateOfflineThreadingID()), // FIX: Valid 64-bit ID
             tasks: [query],
             version_id: '24631415369801570',
         },
@@ -220,7 +175,11 @@ async function safeGcname(name) {
             if (typeof api.gcname === 'function') {
                 await api.gcname(name, threadID);
             } else {
-                await rawGcname(api, name, threadID);
+                // Fallback to raw MQTT if api.gcname is missing
+                const ctx = api.ctx || {};
+                const mqttClient = api.mqttClient || ctx.mqttClient;
+                const query = { label: '32', payload: JSON.stringify({ thread_key: threadID.toString(), thread_name: name, sync_group: 1 }), queue_name: threadID.toString(), task_id: (ctx.wsTaskNumber = (ctx.wsTaskNumber || 0) + 1) };
+                await new Promise((res, rej) => mqttClient.publish('/ls_req', JSON.stringify({ app_id: ctx.appID || "2220391788200892", payload: JSON.stringify({ epoch_id: parseInt(generateOfflineThreadingID()), tasks: [query], version_id: '24631415369801570' }), request_id: (ctx.wsReqNumber = (ctx.wsReqNumber || 0) + 1), type: 3 }), { qos: 1 }, (e) => e ? rej(e) : res()));
             }
             log(`✅ Group name → "${name}"`);
             threadInfoCache = null;
@@ -238,11 +197,13 @@ async function safeGcname(name) {
 async function safeSetNickname(nickname, uid) {
     for (let attempt = 1; attempt <= CONFIG.API_RETRY_ATTEMPTS; attempt++) {
         try {
+            // Try direct API methods first (if they exist in user's ws3-fca)
             if (typeof api.changeNickname === 'function') {
                 await api.changeNickname(nickname, threadID, uid);
             } else if (typeof api.setNickname === 'function') {
                 await api.setNickname(nickname, threadID, uid);
             } else {
+                // If missing, use the exact MQTT packet logic from source code
                 await rawSetNickname(api, nickname, threadID, uid);
             }
             log(`✅ Nickname → "${nickname}" [${uid}${uid === botUID ? ' (bot)' : ''}]`);
@@ -377,12 +338,13 @@ function startWatcher() {
     log('👀 File watcher active');
 }
 
-// ==================== WEBSERVER & KEEP-ALIVE ====================
+// ==================== WEBSERVER ====================
 const app = express();
 app.get('/', (_req, res) => res.status(200).send('Locker Bot ✅'));
 app.get('/health', (_req, res) => res.status(200).json({ ok: true, ts: Date.now(), uid: botUID, threadID, groupLock: groupNameLock, nickLock: nicknameLock ? (nicknameLock.single || `${Object.keys(nicknameLock.mappings).length} users`) : null }));
 app.listen(CONFIG.PORT, () => log(`🌐 Port ${CONFIG.PORT}`));
 
+// ==================== KEEP-ALIVE ====================
 if (CONFIG.RENDER_URL) {
     setInterval(() => {
         try {
