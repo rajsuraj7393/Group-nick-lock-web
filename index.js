@@ -7,9 +7,7 @@ const {
     MessengerClient,
     Platform,
     CookieManager,
-    RenameThreadTask,
-    MqttTopic,
-    QoS
+    RenameThreadTask
 } = require('messagix-js');
 
 // ==================== CONFIG ====================
@@ -46,14 +44,24 @@ function log(...a) {
     console.log(`[${ts}]`, ...a);
 }
 
-// ==================== COOKIE PARSER ====================
+// ✅ FIX: Valid Logger for messagix-js
+const customLogger = {
+    debug: log,
+    info: log,
+    warn: log,
+    error: log,
+    trace: log,
+    fatal: log,
+    child: () => customLogger
+};
+
+// ==================== FILE READERS ====================
 function readCookies() {
     if (!fs.existsSync(CONFIG.COOKIE_FILE)) {
         log('❌ cookies.txt missing');
         process.exit(1);
     }
     const raw = fs.readFileSync(CONFIG.COOKIE_FILE, 'utf8').trim();
-    // CookieManager messenger.com string format support karta hai
     return CookieManager.fromString(Platform.Messenger, raw);
 }
 
@@ -107,17 +115,22 @@ function parseNickname() {
     return { mappings, single };
 }
 
-// ==================== THREAD INFO (with cache bust) ====================
+// ==================== CORE HELPERS ====================
 async function getThreadInfo(force = false) {
-    if (!force && threadInfoCache && Date.now() - threadInfoCacheTs < 60_000) {
+    if (!force && threadInfoCache && Date.now() - threadInfoCacheTs < 60000) {
         return threadInfoCache;
     }
-    const threads = await client.getThreads({ force: true });
-    const t = threads.find(x => String(x.id) === String(threadID));
-    if (!t) throw new Error('Thread not found in fetched list');
-    threadInfoCache = t;
-    threadInfoCacheTs = Date.now();
-    return t;
+    try {
+        const threads = await client.getThreads({ force: true });
+        const t = threads.find(x => String(x.id) === String(threadID));
+        if (!t) throw new Error('Thread not found in fetched list');
+        threadInfoCache = t;
+        threadInfoCacheTs = Date.now();
+        return t;
+    } catch (e) {
+        log('Error fetching thread info:', e.message);
+        return null;
+    }
 }
 
 function getParticipants(threadInfo) {
@@ -128,22 +141,17 @@ function getParticipants(threadInfo) {
     }));
 }
 
-// ==================== GROUP RENAME (messagix-js way) ====================
+// ==================== GROUP RENAME ====================
 async function renameGroupSafe(newName) {
     try {
-        // Preferred: agar client.renameThread available hai
         if (typeof client.renameThread === 'function') {
             await client.renameThread(BigInt(threadID), newName);
         } else {
-            // Fallback: RenameThreadTask manually bhejein
-            const task = new RenameThreadTask({
-                threadId: BigInt(threadID),
-                name: newName
-            });
-            await client.executeTask(task); // library ke internal method ka naam alag ho sakta hai
+            const task = new RenameThreadTask({ threadId: BigInt(threadID), name: newName });
+            await client.executeTask(task);
         }
         threadInfoCache = null;
-        log(`✅ Group name → "${newName}"`);
+        log(`✅ Group name requested → "${newName}"`);
         return true;
     } catch (e) {
         log(`❌ Group rename failed: ${e.message}`);
@@ -159,14 +167,14 @@ function generateOfflineThreadingID() {
 }
 
 async function setNicknameSafe(nickname, uid) {
-    const mqtt = client.mqtt || client._mqtt;
+    const mqtt = client.mqtt || client._mqtt || client.transport?.mqtt;
     if (!mqtt || typeof mqtt.publish !== 'function') {
-        log('❌ MQTT client not accessible from messagix-js');
+        log('❌ MQTT client not accessible');
         return false;
     }
 
     const payload = {
-        app_id: '772021112871879', // Messenger web ka app_id
+        app_id: '772021112871879',
         payload: JSON.stringify({
             epoch_id: parseInt(generateOfflineThreadingID(), 10),
             tasks: [{
@@ -181,14 +189,14 @@ async function setNicknameSafe(nickname, uid) {
                 task_id: Date.now(),
                 failure_count: null
             }],
-            version_id: '9507618899363250' // nickname ke liye verified version
+            version_id: '9507618899363250'
         }),
         request_id: Date.now(),
         type: 3
     };
 
     try {
-        await mqtt.publish(MqttTopic.LS_REQ || '/ls_req', JSON.stringify(payload), { qos: QoS.AtLeastOnce });
+        await mqtt.publish('/ls_req', JSON.stringify(payload), { qos: 1 });
         log(`📤 Nickname payload sent [${uid} → "${nickname}"]`);
         return true;
     } catch (e) {
@@ -197,21 +205,22 @@ async function setNicknameSafe(nickname, uid) {
     }
 }
 
-// ==================== VERIFICATION (sabse important) ====================
+// ==================== VERIFICATION ====================
 async function verifyGroupName(expected) {
     await sleep(CONFIG.VERIFY_WAIT_MS);
     const t = await getThreadInfo(true);
-    if (String(t.name) === expected) {
+    if (t && String(t.name) === expected) {
         log(`✅ Verified: group name actually changed to "${expected}"`);
         return true;
     }
-    log(`❌ Verification failed: server still shows "${t.name}"`);
+    log(`❌ Verification failed: server still shows "${t?.name || 'unknown'}"`);
     return false;
 }
 
 async function verifyNickname(expected, uid) {
     await sleep(CONFIG.VERIFY_WAIT_MS);
     const t = await getThreadInfo(true);
+    if (!t) return false;
     const p = getParticipants(t).find(x => x.id === String(uid));
     if (p && p.nickname === expected) {
         log(`✅ Verified: nickname actually changed [${uid} → "${expected}"]`);
@@ -228,6 +237,7 @@ async function bulkApplyNicknames() {
     log('🚀 Bulk nickname apply starting...');
     try {
         const t = await getThreadInfo(true);
+        if (!t) throw new Error('No thread info available');
         const participants = getParticipants(t);
         let applied = 0, skipped = 0, failed = 0;
 
@@ -241,7 +251,9 @@ async function bulkApplyNicknames() {
                 continue;
             }
 
-            if (i > 0) await sleep(CONFIG.BULK_DELAY_MIN_MS + Math.random() * (CONFIG.BULK_DELAY_MAX_MS - CONFIG.BULK_DELAY_MIN_MS));
+            if (i > 0 || applied > 0) {
+                await sleep(CONFIG.BULK_DELAY_MIN_MS + Math.random() * (CONFIG.BULK_DELAY_MAX_MS - CONFIG.BULK_DELAY_MIN_MS));
+            }
 
             const sent = await setNicknameSafe(target, p.id);
             if (!sent) { failed++; continue; }
@@ -260,13 +272,14 @@ async function bulkApplyNicknames() {
     }
 }
 
-// ==================== EVENT HANDLERS (real-time lock) ====================
+// ==================== EVENT LISTENERS ====================
 function setupEventListeners() {
-    // Group name change detect + revert
     client.on('threadsUpdated', async (threads) => {
-        if (!groupNameLock) return;
         const t = threads.find(x => String(x.id) === String(threadID));
-        if (t && String(t.name) !== groupNameLock) {
+        if (!t) return;
+
+        // Group Name Lock
+        if (groupNameLock && String(t.name) !== groupNameLock) {
             log(`⚠️ Rename detected → "${t.name}", reverting to "${groupNameLock}"`);
             if (revertTimers.name) clearTimeout(revertTimers.name);
             revertTimers.name = setTimeout(async () => {
@@ -274,30 +287,26 @@ function setupEventListeners() {
                 if (ok) await verifyGroupName(groupNameLock);
             }, CONFIG.REVERT_DELAY_MS);
         }
-    });
 
-    // Nickname change detect + revert
-    client.on('threadsUpdated', async (threads) => {
-        if (!nicknameLock) return;
-        const t = threads.find(x => String(x.id) === String(threadID));
-        if (!t) return;
-
-        for (const p of getParticipants(t)) {
-            const target = nicknameLock.mappings[p.id] || nicknameLock.single;
-            if (target && p.nickname !== target) {
-                log(`⚠️ Nickname [${p.id}] → "${p.nickname}", reverting to "${target}"`);
-                const key = `nick:${p.id}`;
-                if (revertTimers[key]) clearTimeout(revertTimers[key]);
-                revertTimers[key] = setTimeout(async () => {
-                    const sent = await setNicknameSafe(target, p.id);
-                    if (sent) await verifyNickname(target, p.id);
-                }, CONFIG.REVERT_DELAY_MS);
+        // Nickname Lock
+        if (nicknameLock) {
+            for (const p of getParticipants(t)) {
+                const target = nicknameLock.mappings[p.id] || nicknameLock.single;
+                if (target && p.nickname !== target) {
+                    log(`⚠️ Nickname [${p.id}] → "${p.nickname}", reverting to "${target}"`);
+                    const key = `nick:${p.id}`;
+                    if (revertTimers[key]) clearTimeout(revertTimers[key]);
+                    revertTimers[key] = setTimeout(async () => {
+                        const sent = await setNicknameSafe(target, p.id);
+                        if (sent) await verifyNickname(target, p.id);
+                    }, CONFIG.REVERT_DELAY_MS);
+                }
             }
         }
     });
 }
 
-// ==================== WATCHER (file-based changes) ====================
+// ==================== FILE WATCHER ====================
 function startWatcher() {
     setInterval(async () => {
         if (!client) return;
@@ -355,10 +364,11 @@ async function start() {
     client = new MessengerClient({
         platform: Platform.Messenger,
         cookies: cookies.getAll(),
-        enableE2EE: false, // E2EE zaroori nahi locker ke liye
-        logger: { child: () => ({ debug: () => {}, info: () => {}, warn: log, error: log, trace: () => {} }) }
+        enableE2EE: false,
+        logger: customLogger // ✅ Logger fixed
     });
 
+    log('⏳ Connecting to messenger.com...');
     await client.loadMessagesPage();
     await client.connect();
     botUID = String(client.getUserId());
@@ -369,9 +379,10 @@ async function start() {
 
     await sleep(3000);
 
+    // Startup apply
     if (groupNameLock) {
         const t = await getThreadInfo(true);
-        if (String(t.name) !== groupNameLock) {
+        if (t && String(t.name) !== groupNameLock) {
             const ok = await renameGroupSafe(groupNameLock);
             if (ok) await verifyGroupName(groupNameLock);
         } else {
@@ -384,7 +395,7 @@ async function start() {
     }
 }
 
-// ==================== SAFETY ====================
+// ==================== SAFETY & GRACEFUL SHUTDOWN ====================
 process.on('SIGINT', () => { Object.values(revertTimers).forEach(clearTimeout); process.exit(0); });
 process.on('SIGTERM', () => { Object.values(revertTimers).forEach(clearTimeout); process.exit(0); });
 process.on('unhandledRejection', r => log('unhandledRejection:', r?.message || r));
