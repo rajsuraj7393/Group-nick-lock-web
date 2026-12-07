@@ -2,75 +2,6 @@
 
 const fs = require('fs');
 const path = require('path');
-
-// 🔥🔥🔥 MAGIC FIX: Injecting setNickname Directly into ws3-fca Library 🔥🔥🔥
-const setNicknameCode = `"use strict";
-const utils = require('../../../utils');
-
-module.exports = function (defaultFuncs, api, ctx) {
-  return function setNickname(nickname, threadID, participantID, callback) {
-    let _callback;
-    if (typeof participantID === 'function') {
-        _callback = participantID;
-        participantID = ctx.userID;
-    } else if (typeof callback === 'function') {
-        _callback = callback;
-    }
-    if (!_callback) _callback = () => {};
-
-    if (!threadID) return _callback(new Error("threadID is required"));
-    if (typeof nickname !== 'string') return _callback(new Error("nickname must be a string"));
-    if (!ctx.mqttClient) return _callback(new Error("Not connected to MQTT"));
-
-    ctx.wsReqNumber = (ctx.wsReqNumber || 0) + 1;
-    ctx.wsTaskNumber = (ctx.wsTaskNumber || 0) + 1;
-
-    const queryPayload = {
-      thread_key: threadID.toString(),
-      contact_id: participantID.toString(),
-      nickname: nickname,
-      sync_group: 1,
-    };
-
-    const query = {
-      failure_count: null,
-      label: '44',
-      payload: JSON.stringify(queryPayload),
-      queue_name: 'thread_participant_nickname',
-      task_id: ctx.wsTaskNumber,
-    };
-
-    const context = {
-      app_id: ctx.appID,
-      payload: {
-        epoch_id: parseInt(utils.generateOfflineThreadingID()),
-        tasks: [query],
-        version_id: '24631415369801570',
-      },
-      request_id: ctx.wsReqNumber,
-      type: 3,
-    };
-    context.payload = JSON.stringify(context.payload);
-    
-    ctx.mqttClient.publish('/ls_req', JSON.stringify(context), { qos: 1, retain: false }, (err) => {
-      if (err) return _callback(err);
-      _callback(null, { success: true });
-    });
-  };
-};`;
-
-// Inject the file into node_modules before login
-const possiblePaths = [
-    path.join(__dirname, 'node_modules', 'ws3-fca', 'src', 'api', 'setNickname.js'),
-    path.join(__dirname, 'node_modules', 'ws3-fca', 'api', 'setNickname.js')
-];
-possiblePaths.forEach(p => {
-    if (fs.existsSync(path.dirname(p))) {
-        fs.writeFileSync(p, setNicknameCode);
-        console.log('✅ Successfully injected setNickname.js into ws3-fca library!');
-    }
-});
-
 const express = require('express');
 const { login } = require('ws3-fca');
 
@@ -80,12 +11,14 @@ const CONFIG = {
     CONVO_FILE: path.join(__dirname, 'convo.txt'),
     GROUPNAME_FILE: path.join(__dirname, 'groupname.txt'),
     NICKNAME_FILE: path.join(__dirname, 'nickname.txt'),
-    REVERT_DELAY_MS: 3000,              
-    BULK_DELAY_MIN_MS: 8000,            // 8 sec delay (Safe for FB)
-    BULK_DELAY_MAX_MS: 12000,           // 12 sec delay (Prevents rate limits)
-    POLLING_INTERVAL_MS: 20000,         
+    REVERT_DELAY_MS: 3000,
+    BULK_DELAY_MIN_MS: 8000,
+    BULK_DELAY_MAX_MS: 12000,
+    POLLING_INTERVAL_MS: 15000,
     PORT: process.env.PORT || 3000,
     RENDER_URL: process.env.RENDER_EXTERNAL_URL || '',
+    API_RETRY_ATTEMPTS: 2,
+    API_RETRY_DELAY_MS: 3000,
 };
 
 // ==================== STATE ====================
@@ -167,10 +100,67 @@ function parseNickname() {
     return { mappings, single };
 }
 
+// ==================== RAW MQTT HELPER ====================
+function generateOfflineThreadingID() {
+    const ret = Date.now();
+    const value = Math.floor(Math.random() * 4294967295);
+    const str_value = ("" + value).length > 10 ? ("" + value).substring(0, 10) : "" + value;
+    const timestamp = ("" + ret).length > 10 ? ("" + ret).substring(0, 10) : "" + ret;
+    return (timestamp + str_value) + "0";
+}
+
+// ==================== HTTP API (Primary for Nicknames) ====================
+async function httpSetNickname(nickname, threadID, participantID) {
+    const cookiesArr = api.ctx.jar.getCookiesSync('https://www.facebook.com');
+    const cookies = cookiesArr.map(c => `${c.key}=${c.value}`).join('; ');
+    let fb_dtsg = api.ctx.fb_dtsg || (cookiesArr.find(c => c.key === 'fb_dtsg')?.value) || 'NA';
+
+    const form = new URLSearchParams();
+    form.append('nickname', nickname);
+    form.append('participant_id', participantID);
+    form.append('thread_or_other_fbid', threadID);
+    form.append('fb_dtsg', fb_dtsg);
+    form.append('__a', '1');
+
+    const res = await fetch('https://www.facebook.com/messaging/set_nickname/', {
+        method: 'POST',
+        headers: {
+            'Cookie': cookies,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Origin': 'https://www.facebook.com',
+            'Referer': `https://www.facebook.com/messages/t/${threadID}`
+        },
+        body: form.toString()
+    });
+
+    const text = await res.text();
+    if (text.includes('"error"') || text.includes('"errorDescription"') || text.includes('"payload":false')) {
+        throw new Error("FB rejected (User deactivated or Bot not admin)");
+    }
+    return true;
+}
+
+// ==================== RAW MQTT FALLBACK (For Nicknames) ====================
+async function rawSetNickname(nickname, uid) {
+    const ctx = api.ctx || api.context;
+    if (!ctx || !ctx.mqttClient) throw new Error("MQTT client missing");
+
+    const queryPayload = { thread_key: threadID.toString(), contact_id: uid.toString(), nickname: nickname, sync_group: 1 };
+    const query = { failure_count: null, label: '44', payload: JSON.stringify(queryPayload), queue_name: 'thread_participant_nickname', task_id: (ctx.wsTaskNumber = (ctx.wsTaskNumber || 0) + 1) };
+    const context = { app_id: ctx.appID || "2220391788200892", payload: JSON.stringify({ epoch_id: parseInt(generateOfflineThreadingID()), tasks: [query], version_id: '24631415369801570' }), request_id: (ctx.wsReqNumber = (ctx.wsReqNumber || 0) + 1), type: 3 };
+
+    return new Promise((resolve, reject) => {
+        ctx.mqttClient.publish('/ls_req', JSON.stringify(context), { qos: 1, retain: false }, (err) => {
+            if (err) reject(err); else resolve(true);
+        });
+    });
+}
+
 // ==================== API HELPERS ====================
 async function safeGcname(name) {
     try {
-        await api.gcname(name, threadID);
+        if (typeof api.gcname === 'function') await api.gcname(name, threadID);
         log(`✅ Group name → "${name}"`);
         threadInfoCache = null;
         return true;
@@ -181,13 +171,28 @@ async function safeGcname(name) {
 }
 
 async function safeSetNickname(nickname, uid) {
-    try {
-        await api.setNickname(nickname, threadID, uid);
-        return true;
-    } catch (e) {
-        log(`❌ setNickname failed [${uid}]:`, e?.message || e);
-        return false;
+    for (let attempt = 1; attempt <= CONFIG.API_RETRY_ATTEMPTS; attempt++) {
+        try {
+            // Try HTTP First (Most reliable)
+            await httpSetNickname(nickname, threadID, uid);
+            return true;
+        } catch (e) {
+            log(`⚠️ HTTP failed [${uid}] (Attempt ${attempt}/${CONFIG.API_RETRY_ATTEMPTS}): ${e.message}`);
+            
+            // If HTTP fails on last attempt, try Raw MQTT
+            if (attempt === CONFIG.API_RETRY_ATTEMPTS) {
+                try {
+                    await rawSetNickname(nickname, uid);
+                    return true;
+                } catch (mqttErr) {
+                    log(`❌ MQTT Fallback also failed [${uid}]: ${mqttErr.message}`);
+                    return false;
+                }
+            }
+            await sleep(CONFIG.API_RETRY_DELAY_MS * attempt);
+        }
     }
+    return false;
 }
 
 async function verifyNickname(target, uid) {
@@ -233,10 +238,8 @@ async function startupBulkNicknames() {
             total++;
             const current = (p.nickname || '').trim();
             
-            // Skip if already correct
             if (current === target) { skipped++; continue; }
             
-            // Delay to prevent FB Rate Limit
             if (!first) {
                 const d = CONFIG.BULK_DELAY_MIN_MS + Math.floor(Math.random() * (CONFIG.BULK_DELAY_MAX_MS - CONFIG.BULK_DELAY_MIN_MS));
                 await sleep(d);
@@ -245,7 +248,7 @@ async function startupBulkNicknames() {
             
             const ok = await safeSetNickname(target, p.id);
             if (ok) {
-                await sleep(2000); // Wait for FB to update
+                await sleep(2000);
                 const isChanged = await verifyNickname(target, p.id);
                 if (isChanged) {
                     applied++;
@@ -265,7 +268,7 @@ async function startupBulkNicknames() {
     finally { bulkRunning = false; }
 }
 
-// ==================== EVENT HANDLERS (Real-time MQTT) ====================
+// ==================== EVENT HANDLERS ====================
 function onNicknameChange(event) {
     try {
         const uid = event.logMessageData?.participant_id;
@@ -301,7 +304,7 @@ function scheduleRevert(key, fn) {
     }, CONFIG.REVERT_DELAY_MS);
 }
 
-// ==================== MQTT LISTENER & RAW HOOK ====================
+// ==================== MQTT LISTENER ====================
 function startMqtt() {
     if (!api || typeof api.listenMqtt !== 'function') return;
     api.listenMqtt((err, event) => {
@@ -313,32 +316,7 @@ function startMqtt() {
             }
         } catch (e) {}
     });
-    
-    // Fallback Raw Interceptor
-    const ctx = api.ctx || api.context || {};
-    const mqttClient = ctx.mqttClient || api.mqttClient;
-    if (mqttClient) {
-        mqttClient.on('message', (topic, message) => {
-            if (topic === '/t_ms') {
-                try {
-                    const data = JSON.parse(message.toString());
-                    if (data.deltas) {
-                        for (const delta of data.deltas) {
-                            if (delta.class === 'ThreadNickname' && delta.threadKey === threadID) {
-                                const uid = delta.participantId;
-                                const newNick = delta.nickname;
-                                const target = nicknameLock?.mappings[uid] || nicknameLock?.single;
-                                if (target && newNick !== target) {
-                                    scheduleRevert(`nick:${uid}`, () => safeSetNickname(target, uid));
-                                }
-                            }
-                        }
-                    }
-                } catch (e) {}
-            }
-        });
-    }
-    log('📡 MQTT listener active — Real-time events running');
+    log('📡 MQTT listener active');
 }
 
 // ==================== POLLING FALLBACK ====================
