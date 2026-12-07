@@ -1,16 +1,9 @@
 {
-  "name": "fb-locker-bot",
+  "name": "messenger-locker",
   "version": "1.0.0",
   "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
   "dependencies": {
-    "axios": "^1.7.0",
-    "express": "^4.19.2",
-    "googlethis": "^1.1.0",
-    "ws3-fca": "latest",
-    "yt-search": "^2.11.1",
-    "ytdl-core": "^4.11.5"
+    "messagix-js": "^0.1.0",
+    "express": "^4.19.2"
   }
 }
