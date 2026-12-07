@@ -136,7 +136,7 @@ function parseNickname() {
     return { mappings, single };
 }
 
-// ==================== API HELPERS (PROMISE FIXED) ====================
+// ==================== API HELPERS (FIXED) ====================
 function isRateLimit(err) {
     const m = (err?.message || String(err)).toLowerCase();
     return m.includes('rate') || m.includes('limit') || m.includes('spam') || m.includes('too many');
@@ -145,7 +145,6 @@ function isRateLimit(err) {
 async function safeGcname(name) {
     for (let attempt = 1; attempt <= CONFIG.API_RETRY_ATTEMPTS; attempt++) {
         try {
-            // Direct Promise call (No callback, fixes the apply error)
             await api.gcname(name, threadID);
             log(`✅ Group name → "${name}"`);
             threadInfoCache = null;
@@ -163,24 +162,24 @@ async function safeGcname(name) {
 async function safeSetNickname(nickname, uid) {
     for (let attempt = 1; attempt <= CONFIG.API_RETRY_ATTEMPTS; attempt++) {
         try {
-            // Direct Promise call (No callback)
-            await api.setNickname(nickname, threadID, uid);
-            log(`✅ Nickname → "${nickname}" [${uid}${uid === botUID ? ' (bot)' : ''}]`);
-            return true;
-        } catch (e) {
-            log(`❌ setNickname failed [${uid}] (Attempt ${attempt}/${CONFIG.API_RETRY_ATTEMPTS}):`, e?.message || e);
-            
-            // Fallback agar kisi wajah se setNickname fail ho
-            if (attempt === CONFIG.API_RETRY_ATTEMPTS && typeof api.changeNickname === 'function') {
-                try {
-                    await api.changeNickname(nickname, threadID, uid);
-                    log(`✅ Nickname (fallback) → "${nickname}" [${uid}]`);
-                    return true;
-                } catch (e2) {
-                    log(`❌ changeNickname fallback failed [${uid}]:`, e2?.message || e2);
-                }
+            // Primary: changeNickname (jo tumhare ws3-fca version me available hai)
+            if (typeof api.changeNickname === 'function') {
+                await api.changeNickname(nickname, threadID, uid);
+                log(`✅ Nickname → "${nickname}" [${uid}${uid === botUID ? ' (bot)' : ''}]`);
+                return true;
             }
-            
+            // Fallback: setNickname (agar future version me change ho)
+            else if (typeof api.setNickname === 'function') {
+                await api.setNickname(nickname, threadID, uid);
+                log(`✅ Nickname → "${nickname}" [${uid}${uid === botUID ? ' (bot)' : ''}]`);
+                return true;
+            }
+            else {
+                throw new Error("Neither changeNickname nor setNickname exists in API");
+            }
+        } catch (e) {
+            log(`❌ Nickname change failed [${uid}] (Attempt ${attempt}/${CONFIG.API_RETRY_ATTEMPTS}):`, e?.message || e);
+            if (attempt === CONFIG.API_RETRY_ATTEMPTS) return false;
             const d = isRateLimit(e) ? CONFIG.API_RETRY_DELAY_MS * attempt * 3 : CONFIG.API_RETRY_DELAY_MS * attempt;
             await sleep(d);
         }
